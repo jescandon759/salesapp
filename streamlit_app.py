@@ -156,6 +156,12 @@ if archivo_ventas is not None:
         st.sidebar.error(f"No se pudieron leer las ventas: {e}")
         pedidos, alias = None, {}
 
+if archivo_ventas is not None and pedidos is not None and len(pedidos):
+    st.sidebar.success(
+        f"✅ Se leyeron **{len(pedidos):,} pedidos** de **{pedidos['cliente'].nunique():,} clientes** "
+        f"({pedidos['fecha'].min():%d/%m/%Y} a {pedidos['fecha'].max():%d/%m/%Y})."
+    )
+
 st.sidebar.header("3. Filtros")
 giros_sel = st.sidebar.multiselect("Giros", list(lg.GIROS), default=lg.GIROS_DEFAULT if not es_demo else list(lg.GIROS))
 municipios_sel: list[str] = []
@@ -182,7 +188,13 @@ with st.sidebar.expander("Ajustes"):
 # --------------------------------------------------------------------------
 
 st.title("Radar de cobertura")
-if es_demo:
+if es_demo and archivo_ventas is not None:
+    st.info(
+        "Estás usando **tus ventas** con negocios de ejemplo. Si los nombres de tus clientes no son los del "
+        "ejemplo, no habrá empates: para tus clientes reales elige «INEGI (DENUE)» en la barra lateral.",
+        icon="ℹ️",
+    )
+elif es_demo:
     st.warning(
         "**Estás viendo DATOS DE EJEMPLO, totalmente inventados** (negocios, clientes, vendedores y ventas). "
         "Para usar datos reales elige «INEGI (DENUE)» en la barra lateral y sube tu historial de pedidos.",
