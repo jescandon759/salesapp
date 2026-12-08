@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+.streamlit/secrets.toml
+# Nunca subir datos reales de clientes o ventas
+*.xlsx
+*.xls
+*.csv
+*.zip

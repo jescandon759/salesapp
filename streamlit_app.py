@@ -1,0 +1,566 @@
+"""Radar de cobertura — prototipo de la lógica y del tablero del dueño.
+
+Sirve para probar dos cosas antes del piloto:
+1. Si el radar (negocios donde falta tu producto, ordenados) recomienda bien.
+2. Si el tablero del dueño (clientes, alertas y vendedores) se entiende.
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import altair as alt
+import pandas as pd
+import pydeck as pdk
+import requests
+import streamlit as st
+
+import logica as lg
+
+AZUL = "#257de0"     # clientes actuales
+NARANJA = "#f47230"  # prospectos recomendados
+GRIS = "#9c9c9c"     # resto de negocios sin cubrir
+
+st.set_page_config(page_title="Radar de cobertura", page_icon="📍", layout="wide")
+
+
+# --------------------------------------------------------------------------
+# Carga de datos (con caché)
+# --------------------------------------------------------------------------
+
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner="Descargando el directorio del INEGI…")
+def descargar_denue(cve_ent: str) -> pd.DataFrame:
+    partes, errores = [], []
+    for url in lg.urls_denue(cve_ent):
+        try:
+            r = requests.get(url, timeout=120, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and r.content[:2] == b"PK":
+                partes.append(lg.leer_denue(r.content, url))
+                if url.endswith(f"denue_{cve_ent}_csv.zip"):
+                    break  # el estado viene en un solo archivo
+            else:
+                errores.append(f"{url} → respuesta {r.status_code}")
+        except Exception as e:  # red caída, zip dañado, etc.
+            errores.append(f"{url} → {type(e).__name__}")
+    if not partes:
+        raise RuntimeError("; ".join(errores) or "sin respuesta")
+    return pd.concat(partes, ignore_index=True)
+
+
+@st.cache_data(show_spinner="Leyendo el archivo del DENUE…")
+def leer_denue_subido(contenido: bytes, nombre: str) -> pd.DataFrame:
+    return lg.leer_denue(contenido, nombre)
+
+
+@st.cache_data(show_spinner=False)
+def datos_demo(hoy: date):
+    denue = lg.demo_denue()
+    pedidos, alias = lg.demo_ventas(denue, hoy)
+    return denue, pedidos, alias
+
+
+@st.cache_data(show_spinner="Leyendo tus ventas…")
+def leer_archivo_ventas(contenido: bytes, nombre: str) -> dict[str, pd.DataFrame]:
+    import io
+
+    if nombre.lower().endswith(".csv"):
+        for cod in ("utf-8-sig", "latin-1"):
+            try:
+                return {"datos": pd.read_csv(io.BytesIO(contenido), encoding=cod)}
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("No se pudo leer el CSV.")
+    return pd.read_excel(io.BytesIO(contenido), sheet_name=None)
+
+
+@st.cache_data(show_spinner="Buscando a tus clientes en el directorio…")
+def empate_cache(alias_items: tuple, universo: pd.DataFrame, exigencia: int) -> pd.DataFrame:
+    return lg.empatar_clientes({k: list(v) for k, v in alias_items}, universo, exigencia)
+
+
+def pesos_mx(v) -> str:
+    return "—" if pd.isna(v) else f"${v:,.0f}"
+
+
+# --------------------------------------------------------------------------
+# Barra lateral: fuentes y filtros
+# --------------------------------------------------------------------------
+
+st.sidebar.title("📍 Radar de cobertura")
+st.sidebar.caption("Prototipo para probar la lógica antes del piloto.")
+
+st.sidebar.header("1. Negocios")
+fuente = st.sidebar.radio(
+    "¿De dónde salen los negocios?",
+    ["Ejemplo ficticio", "INEGI (DENUE) — descarga", "Subir archivo del DENUE"],
+    help="El DENUE es el directorio público del INEGI con todos los establecimientos del país.",
+)
+
+hoy = st.sidebar.date_input("Fecha de corte", value=date.today(), help="Los días sin comprar y las tendencias se calculan a esta fecha.")
+
+denue, error_denue = None, None
+if fuente.startswith("INEGI"):
+    nombres = {v: k for k, v in lg.ESTADOS.items()}
+    estado = st.sidebar.selectbox("Estado", list(nombres), index=list(nombres).index("San Luis Potosí"))
+    try:
+        denue = descargar_denue(nombres[estado])
+    except Exception as e:
+        error_denue = (
+            "No se pudo descargar el directorio del INEGI desde aquí. "
+            "Descárgalo tú desde https://www.inegi.org.mx/app/descarga/?ti=6 "
+            "(elige el estado, formato CSV) y súbelo con la opción «Subir archivo del DENUE». "
+            f"Detalle: {e}"
+        )
+elif fuente.startswith("Subir"):
+    archivo_denue = st.sidebar.file_uploader("Archivo del DENUE (.zip o .csv)", type=["zip", "csv"])
+    if archivo_denue is not None:
+        try:
+            denue = leer_denue_subido(archivo_denue.getvalue(), archivo_denue.name)
+        except Exception as e:
+            error_denue = f"No se pudo leer ese archivo: {e}"
+
+st.sidebar.header("2. Ventas")
+archivo_ventas = st.sidebar.file_uploader(
+    "Historial de pedidos (.xlsx o .csv)",
+    type=["xlsx", "csv"],
+    help="Sirve el libro del CRM descargado como Excel (hojas de pedidos, clientes y vendedores) "
+         "o cualquier tabla con fecha, cliente, vendedor y total.",
+)
+st.sidebar.caption("Tus archivos se procesan solo durante tu sesión; la app no los guarda.")
+
+es_demo = fuente == "Ejemplo ficticio"
+pedidos, alias = None, {}
+
+if es_demo and archivo_ventas is None:
+    denue, pedidos, alias = datos_demo(hoy)
+elif es_demo:
+    denue = lg.demo_denue()
+
+if archivo_ventas is not None:
+    try:
+        libro = leer_archivo_ventas(archivo_ventas.getvalue(), archivo_ventas.name)
+        pedidos, alias = lg.leer_ventas_libro(libro, hoy)
+        if pedidos is None:  # no es el libro del CRM: pedir las columnas
+            hoja = st.sidebar.selectbox("Hoja con los pedidos", list(libro)) if len(libro) > 1 else list(libro)[0]
+            tabla = libro[hoja]
+            sugeridas = lg.detectar_columnas(tabla)
+            opciones = [None] + [str(c) for c in tabla.columns]
+            st.sidebar.markdown("**Indica las columnas**")
+            mapa = {}
+            for campo, etiqueta in (("fecha", "Fecha"), ("cliente", "Cliente"), ("vendedor", "Vendedor (opcional)"), ("total", "Total $")):
+                pos = opciones.index(sugeridas[campo]) if sugeridas[campo] in opciones else 0
+                mapa[campo] = st.sidebar.selectbox(etiqueta, opciones, index=pos, key=f"col_{campo}")
+            tabla.columns = [str(c) for c in tabla.columns]
+            pedidos = lg.armar_pedidos(tabla, mapa, hoy)
+            alias = {c: [c] for c in pedidos["cliente"].unique()}
+    except Exception as e:
+        st.sidebar.error(f"No se pudieron leer las ventas: {e}")
+        pedidos, alias = None, {}
+
+st.sidebar.header("3. Filtros")
+giros_sel = st.sidebar.multiselect("Giros", list(lg.GIROS), default=lg.GIROS_DEFAULT if not es_demo else list(lg.GIROS))
+municipios_sel: list[str] = []
+if denue is not None and not es_demo:
+    lista_mun = sorted(denue["municipio"].unique())
+    municipios_sel = st.sidebar.multiselect(
+        "Municipios", lista_mun,
+        default=[m for m in lista_mun if lg.normalizar(m) == "SAN LUIS POTOSI"],
+        help="Vacío = todo el estado.",
+    )
+
+with st.sidebar.expander("Ajustes"):
+    monto_minimo = st.number_input(
+        "No contar pedidos menores a ($)", min_value=0, value=100, step=50,
+        help="Sirve para dejar fuera muestras, cortesías y activaciones.",
+    )
+    exigencia = st.slider(
+        "Exigencia al empatar clientes con el directorio", 70, 100, 85,
+        help="Más alto = menos empates equivocados, pero más clientes sin encontrar.",
+    )
+
+# --------------------------------------------------------------------------
+# Encabezado
+# --------------------------------------------------------------------------
+
+st.title("Radar de cobertura")
+if es_demo:
+    st.warning(
+        "**Estás viendo DATOS DE EJEMPLO, totalmente inventados** (negocios, clientes, vendedores y ventas). "
+        "Para usar datos reales elige «INEGI (DENUE)» en la barra lateral y sube tu historial de pedidos.",
+        icon="⚠️",
+    )
+if error_denue:
+    st.error(error_denue)
+if denue is None:
+    st.info("Elige o sube el directorio de negocios en la barra lateral para empezar.")
+    st.stop()
+
+universo = lg.filtrar_universo(denue, giros_sel, municipios_sel)
+if universo.empty:
+    st.info("No hay negocios con esos filtros. Agrega giros o municipios en la barra lateral.")
+    st.stop()
+
+hay_ventas = pedidos is not None and not pedidos.empty
+
+tab_cob, tab_radar, tab_cli, tab_ven, tab_emp, tab_como = st.tabs(
+    ["Cobertura", "Radar", "Clientes", "Vendedores", "Empate de clientes", "Cómo se calcula"]
+)
+
+# --------------------------------------------------------------------------
+# Empate de clientes (se calcula primero porque todo lo demás depende de él)
+# --------------------------------------------------------------------------
+
+ids_cliente: dict[str, float] = {}
+with tab_emp:
+    st.subheader("¿Cuáles negocios del directorio ya son tus clientes?")
+    if not hay_ventas:
+        st.info("Sube tu historial de pedidos para empatar a tus clientes con el directorio.")
+    else:
+        st.caption(
+            "La app busca cada cliente por parecido de nombre dentro de los giros y municipios filtrados. "
+            "Revisa la lista: **desmarca los empates equivocados**. Los clientes sin empate siguen contando "
+            "en Clientes y Vendedores; solo no aparecen en el mapa."
+        )
+        empate = empate_cache(tuple((k, tuple(v)) for k, v in sorted(alias.items())), universo, exigencia)
+        venta_cli = pedidos[pedidos["total"] >= monto_minimo].groupby("cliente")["total"].sum()
+        empate = empate[empate["cliente"].isin(venta_cli.index)].reset_index(drop=True)
+        editado = st.data_editor(
+            empate.sort_values(["ok", "similitud"], ascending=[False, False]),
+            hide_index=True, width="stretch", key="editor_empate",
+            disabled=["cliente", "id", "negocio", "colonia", "municipio", "similitud"],
+            column_order=["ok", "cliente", "negocio", "colonia", "municipio", "similitud"],
+            column_config={
+                "ok": st.column_config.CheckboxColumn("Es el mismo", help="Desmarca si el empate está mal."),
+                "cliente": "Cliente (tus ventas)",
+                "negocio": "Negocio en el directorio",
+                "colonia": "Colonia", "municipio": "Municipio",
+                "similitud": st.column_config.ProgressColumn("Parecido", min_value=0, max_value=100, format="%d"),
+            },
+        )
+        buenos = editado[editado["ok"] & editado["id"].ne("")]
+        for _, f in buenos.iterrows():
+            ids_cliente[f["id"]] = ids_cliente.get(f["id"], 0.0) + float(venta_cli.get(f["cliente"], 0.0))
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Clientes con venta", len(empate))
+        c2.metric("Encontrados en el directorio", len(buenos))
+        c3.metric("Sin encontrar", len(empate) - len(buenos))
+        st.caption(
+            "Un cliente puede no aparecer porque está en otro giro o municipio, porque el directorio lo "
+            "registra con otro nombre, o porque el negocio abrió después de la última actualización del INEGI."
+        )
+
+universo = universo.assign(es_cliente=universo["id"].isin(ids_cliente.keys()))
+
+# --------------------------------------------------------------------------
+# Radar (se calcula aquí porque el mapa de cobertura lo usa)
+# --------------------------------------------------------------------------
+
+with tab_radar:
+    st.subheader("Negocios donde falta tu producto, ordenados")
+    if not ids_cliente:
+        st.info(
+            "Todavía no hay clientes empatados, así que el radar no tiene de quién aprender: "
+            "solo ordena por datos de contacto. Sube tus ventas para que compare contra tus clientes."
+        )
+    with st.expander("Ajustar qué pesa más en el puntaje"):
+        cols = st.columns(4)
+        pesos = {
+            "giro": cols[0].slider("Mismo giro que tus clientes", 0, 100, lg.PESOS_DEFAULT["giro"]),
+            "tamano": cols[1].slider("Tamaño parecido", 0, 100, lg.PESOS_DEFAULT["tamano"]),
+            "cercania": cols[2].slider("Cerca de un cliente actual", 0, 100, lg.PESOS_DEFAULT["cercania"]),
+            "contacto": cols[3].slider("Tiene teléfono o web", 0, 100, lg.PESOS_DEFAULT["contacto"]),
+        }
+    radar = lg.calcular_radar(universo.drop(columns="es_cliente"), ids_cliente, pesos)
+
+    f1, f2, f3 = st.columns([2, 2, 1])
+    giro_r = f1.multiselect("Giro", sorted(radar["giro"].unique()), key="radar_giro")
+    col_r = f2.multiselect("Colonia", sorted(radar["colonia"].unique()), key="radar_col")
+    top_n = f3.number_input("Cuántos mostrar", 10, 500, 30, step=10)
+    vista = radar
+    if giro_r:
+        vista = vista[vista["giro"].isin(giro_r)]
+    if col_r:
+        vista = vista[vista["colonia"].isin(col_r)]
+    vista = vista.head(int(top_n))
+
+    st.dataframe(
+        vista, hide_index=True, width="stretch",
+        column_order=["puntaje", "nombre", "colonia", "motivo", "telefono", "mapa", "giro", "tamano"],
+        column_config={
+            "puntaje": st.column_config.ProgressColumn("Puntaje", min_value=0, max_value=100, format="%.0f"),
+            "nombre": "Negocio", "giro": "Giro", "colonia": "Colonia",
+            "motivo": st.column_config.TextColumn("Por qué", width="large"),
+            "tamano": "Personal", "telefono": "Teléfono",
+            "mapa": st.column_config.LinkColumn("Ubicación", display_text="Ver mapa"),
+        },
+    )
+    st.caption(
+        "El puntaje es un **índice de parecido con tus clientes actuales, no una probabilidad de compra**. "
+        "Lo que hay que comprobar en el piloto es si los negocios de arriba compran más que los de abajo."
+    )
+    exportar = vista[["puntaje", "nombre", "giro", "actividad", "motivo", "calle", "numero", "colonia",
+                      "municipio", "telefono", "tamano", "km_cliente", "mapa"]]
+    st.download_button(
+        "Descargar esta lista (CSV)", exportar.to_csv(index=False).encode("utf-8-sig"),
+        file_name="radar_prospectos.csv", mime="text/csv",
+    )
+
+# --------------------------------------------------------------------------
+# Cobertura
+# --------------------------------------------------------------------------
+
+with tab_cob:
+    st.subheader("Dónde ya estás y dónde falta")
+    n_uni, n_cli = len(universo), int(universo["es_cliente"].sum())
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Negocios en la zona", f"{n_uni:,}")
+    k2.metric("Ya son clientes", f"{n_cli:,}")
+    k3.metric("Cobertura", f"{(n_cli / n_uni * 100):.1f}%")
+    k4.metric("Sin cubrir", f"{n_uni - n_cli:,}")
+
+    n_top = st.slider("Prospectos del radar a resaltar en el mapa", 0, 200, 30, step=10)
+    ids_top = set(radar.head(n_top)["id"])
+    puntos = universo[["id", "nombre", "giro", "colonia", "lat", "lon", "es_cliente"]].copy()
+    puntos["estado"] = "Sin cubrir"
+    puntos.loc[puntos["id"].isin(ids_top), "estado"] = "Prospecto recomendado"
+    puntos.loc[puntos["es_cliente"], "estado"] = "Cliente actual"
+
+    def capa(estado: str, color: str, radio: int, opacidad: float) -> pdk.Layer:
+        rgb = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+        return pdk.Layer(
+            "ScatterplotLayer", data=puntos[puntos["estado"] == estado],
+            get_position="[lon, lat]", get_fill_color=rgb, get_line_color=[255, 255, 255],
+            stroked=True, line_width_min_pixels=1, opacity=opacidad,
+            get_radius=radio, radius_min_pixels=3 if estado == "Sin cubrir" else 5,
+            radius_max_pixels=14, pickable=True,
+        )
+
+    st.pydeck_chart(
+        pdk.Deck(
+            map_style=None,
+            initial_view_state=pdk.ViewState(
+                latitude=float(puntos["lat"].median()), longitude=float(puntos["lon"].median()), zoom=11.5
+            ),
+            layers=[capa("Sin cubrir", GRIS, 25, 0.35), capa("Prospecto recomendado", NARANJA, 45, 0.95),
+                    capa("Cliente actual", AZUL, 45, 0.95)],
+            tooltip={"text": "{nombre}\n{giro} · {colonia}\n{estado}"},
+        ),
+        height=520,
+    )
+    st.markdown(
+        f"<span style='color:{AZUL}'>●</span> Cliente actual &nbsp;&nbsp; "
+        f"<span style='color:{NARANJA}'>●</span> Prospecto recomendado &nbsp;&nbsp; "
+        f"<span style='color:{GRIS}'>●</span> Sin cubrir",
+        unsafe_allow_html=True,
+    )
+
+    a, b = st.columns(2)
+    por_giro = universo.groupby("giro").agg(negocios=("id", "size"), clientes=("es_cliente", "sum")).reset_index()
+    por_giro["cobertura_pct"] = (por_giro["clientes"] / por_giro["negocios"] * 100).round(1)
+    a.markdown("**Cobertura por giro**")
+    a.dataframe(
+        por_giro.sort_values("negocios", ascending=False), hide_index=True, width="stretch",
+        column_config={"giro": "Giro", "negocios": "Negocios", "clientes": "Clientes",
+                       "cobertura_pct": st.column_config.NumberColumn("Cobertura", format="%.1f%%")},
+    )
+    por_col = universo.groupby("colonia").agg(negocios=("id", "size"), clientes=("es_cliente", "sum")).reset_index()
+    por_col["sin_cubrir"] = por_col["negocios"] - por_col["clientes"]
+    b.markdown("**Colonias con más negocios sin cubrir**")
+    b.dataframe(
+        por_col.sort_values("sin_cubrir", ascending=False).head(15), hide_index=True, width="stretch",
+        column_config={"colonia": "Colonia", "negocios": "Negocios", "clientes": "Clientes", "sin_cubrir": "Sin cubrir"},
+    )
+
+# --------------------------------------------------------------------------
+# Clientes
+# --------------------------------------------------------------------------
+
+ICONO_RITMO = {"Al corriente": "🟢 Al corriente", "Atrasado": "🟠 Atrasado", "Inactivo": "🔴 Inactivo", "Nuevo": "🆕 Nuevo"}
+ICONO_TEND = {"Subiendo": "▲ Subiendo", "Bajando": "▼ Bajando", "Estable": "● Estable",
+              "Sin historial": "· Sin historial", "Sin compras recientes": "▼ Sin compras recientes"}
+
+with tab_cli:
+    st.subheader("Ficha de clientes y alertas")
+    if not hay_ventas:
+        st.info("Sube tu historial de pedidos para ver antigüedad, frecuencia, volumen y alertas por cliente.")
+    else:
+        ficha = lg.ficha_clientes(pedidos, hoy, monto_minimo)
+        atrib = lg.atribucion_clientes(pedidos[pedidos["fecha"] <= pd.Timestamp(hoy)], monto_minimo)
+        ficha = ficha.merge(atrib[["cliente", "vendedor"]], on="cliente", how="left")
+
+        atrasados = ficha[ficha["ritmo"].isin(["Atrasado", "Inactivo"])].sort_values("venta_total", ascending=False)
+        bajando = ficha[ficha["tendencia"].isin(["Bajando", "Sin compras recientes"])].sort_values("venta_anterior", ascending=False)
+        subiendo = ficha[ficha["tendencia"] == "Subiendo"].sort_values("venta_reciente", ascending=False)
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Clientes", len(ficha))
+        k2.metric("Fuera de su ritmo de compra", len(atrasados))
+        k3.metric("Con ventas bajando", len(bajando))
+        k4.metric("Con ventas subiendo", len(subiendo))
+
+        cfg_alerta = {
+            "cliente": "Cliente", "vendedor": "Lo consiguió",
+            "frecuencia_dias": st.column_config.NumberColumn("Compra cada (días)", format="%.0f"),
+            "dias_sin_comprar": "Días sin comprar",
+            "ultima_compra": st.column_config.DateColumn("Última compra", format="DD/MM/YYYY"),
+            "venta_total": st.column_config.NumberColumn("Venta acumulada", format="dollar"),
+            "ventana_dias": st.column_config.NumberColumn("Periodo comparado (días)"),
+            "venta_anterior": st.column_config.NumberColumn("Antes", format="dollar"),
+            "venta_reciente": st.column_config.NumberColumn("Ahora", format="dollar"),
+            "cambio_pct": st.column_config.NumberColumn("Cambio", format="%.0f%%"),
+        }
+        cols_tend = ["cliente", "vendedor", "ventana_dias", "venta_anterior", "venta_reciente", "cambio_pct"]
+        s1, s2, s3 = st.tabs([
+            f"🟠 Ya debieron recomprar ({len(atrasados)})", f"▼ Ventas bajando ({len(bajando)})",
+            f"▲ Ventas subiendo ({len(subiendo)})",
+        ])
+        s1.dataframe(
+            atrasados[["cliente", "vendedor", "frecuencia_dias", "dias_sin_comprar", "ultima_compra", "venta_total"]],
+            hide_index=True, width="stretch", column_config=cfg_alerta,
+        )
+        s2.dataframe(bajando[cols_tend], hide_index=True, width="stretch", column_config=cfg_alerta)
+        s3.dataframe(subiendo[cols_tend], hide_index=True, width="stretch", column_config=cfg_alerta)
+        st.caption(
+            "«Antes» y «Ahora» comparan dos periodos iguales y seguidos, del largo que le toca a cada cliente según "
+            "su frecuencia (mínimo 90 días). Ojo con la temporada: en la tabla completa viene además el cambio contra "
+            "el mismo periodo del año anterior, cuando hay historial suficiente."
+        )
+
+        st.markdown("**Todos los clientes**")
+        tabla = ficha.assign(ritmo=ficha["ritmo"].map(ICONO_RITMO), tendencia=ficha["tendencia"].map(ICONO_TEND))
+        st.dataframe(
+            tabla.sort_values("venta_total", ascending=False), hide_index=True, width="stretch",
+            column_order=["cliente", "vendedor", "antiguedad_meses", "compras", "frecuencia_dias", "ticket_promedio",
+                          "venta_total", "ultima_compra", "dias_sin_comprar", "ritmo", "tendencia", "cambio_pct",
+                          "cambio_vs_anio_pct"],
+            column_config={
+                "cliente": "Cliente", "vendedor": "Lo consiguió",
+                "antiguedad_meses": st.column_config.NumberColumn("Antigüedad (meses)", format="%.0f"),
+                "compras": "Compras",
+                "frecuencia_dias": st.column_config.NumberColumn("Compra cada (días)", format="%.0f"),
+                "ticket_promedio": st.column_config.NumberColumn("Pedido promedio", format="dollar"),
+                "venta_total": st.column_config.NumberColumn("Venta acumulada", format="dollar"),
+                "ultima_compra": st.column_config.DateColumn("Última compra", format="DD/MM/YYYY"),
+                "dias_sin_comprar": "Días sin comprar", "ritmo": "Ritmo", "tendencia": "Tendencia",
+                "cambio_pct": st.column_config.NumberColumn("Cambio", format="%.0f%%"),
+                "cambio_vs_anio_pct": st.column_config.NumberColumn("Vs. año anterior", format="%.0f%%"),
+            },
+        )
+
+        st.markdown("**Detalle de un cliente**")
+        elegido = st.selectbox("Cliente", ficha.sort_values("venta_total", ascending=False)["cliente"], label_visibility="collapsed")
+        f = ficha[ficha["cliente"] == elegido].iloc[0]
+        d1, d2, d3, d4, d5 = st.columns(5)
+        d1.metric("Antigüedad", f"{f['antiguedad_meses']:.0f} meses")
+        d2.metric("Compra cada", "—" if pd.isna(f["frecuencia_dias"]) else f"{f['frecuencia_dias']:.0f} días")
+        d3.metric("Pedido promedio", pesos_mx(f["ticket_promedio"]))
+        d4.metric("Venta acumulada", pesos_mx(f["venta_total"]))
+        d5.metric("Días sin comprar", int(f["dias_sin_comprar"]))
+        st.markdown(
+            f"Cliente desde **{f['primera_compra'].strftime('%d/%m/%Y')}** · {int(f['compras'])} compras · "
+            f"Ritmo: **{ICONO_RITMO[f['ritmo']]}** · Tendencia: **{ICONO_TEND[f['tendencia']]}** · "
+            f"Lo consiguió: **{f['vendedor']}**"
+        )
+        det = pedidos[(pedidos["cliente"] == elegido) & (pedidos["total"] >= monto_minimo) & (pedidos["fecha"] <= pd.Timestamp(hoy))]
+        mensual = det.set_index("fecha")["total"].resample("MS").sum().reset_index()
+        mensual["mes"] = mensual["fecha"].dt.strftime("%Y-%m")
+        st.altair_chart(
+            alt.Chart(mensual).mark_bar(color=AZUL, cornerRadiusEnd=4, size=18).encode(
+                x=alt.X("mes:O", title=None, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("total:Q", title="Venta del mes ($)", axis=alt.Axis(format=",.0f", grid=True)),
+                tooltip=[alt.Tooltip("mes:O", title="Mes"), alt.Tooltip("total:Q", title="Venta", format="$,.0f")],
+            ).properties(height=260),
+            width="stretch",
+        )
+
+# --------------------------------------------------------------------------
+# Vendedores
+# --------------------------------------------------------------------------
+
+with tab_ven:
+    st.subheader("Qué vendedor consiguió a cuál cliente y cuánto lleva vendido")
+    if not hay_ventas:
+        st.info("Sube tu historial de pedidos para ver el tablero de vendedores.")
+    else:
+        periodos = {"Últimos 30 días": 30, "Últimos 90 días": 90, "Últimos 12 meses": 365, "Todo el historial": None}
+        periodo = st.radio("Periodo", list(periodos), index=1, horizontal=True)
+        desde = hoy - timedelta(days=periodos[periodo]) if periodos[periodo] else None
+        tab = lg.tablero_vendedores(pedidos, hoy, desde, monto_minimo)
+        if tab.empty:
+            st.info("No hay pedidos en ese periodo.")
+        else:
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Venta del periodo", pesos_mx(tab["venta"].sum()))
+            k2.metric("Clientes nuevos", int(tab["clientes_nuevos"].sum()))
+            k3.metric("De ellos, ya recompraron", int(tab["clientes_ganados"].sum()))
+            st.altair_chart(
+                alt.Chart(tab).mark_bar(color=AZUL, cornerRadiusEnd=4, size=22).encode(
+                    y=alt.Y("vendedor:N", sort="-x", title=None),
+                    x=alt.X("venta:Q", title="Venta del periodo ($)", axis=alt.Axis(format=",.0f")),
+                    tooltip=[alt.Tooltip("vendedor:N", title="Vendedor"), alt.Tooltip("venta:Q", title="Venta", format="$,.0f"),
+                             alt.Tooltip("pedidos:Q", title="Pedidos"), alt.Tooltip("clientes_nuevos:Q", title="Clientes nuevos")],
+                ).properties(height=max(120, 46 * len(tab))),
+                width="stretch",
+            )
+            st.dataframe(
+                tab, hide_index=True, width="stretch",
+                column_config={
+                    "vendedor": "Vendedor", "venta": st.column_config.NumberColumn("Venta", format="dollar"),
+                    "pedidos": "Pedidos", "ticket_promedio": st.column_config.NumberColumn("Pedido promedio", format="dollar"),
+                    "clientes_atendidos": "Clientes atendidos", "clientes_nuevos": "Clientes nuevos",
+                    "clientes_ganados": st.column_config.NumberColumn("Nuevos que recompraron", help="Cuentan como cliente ganado hasta la segunda compra."),
+                },
+            )
+        st.markdown("**Quién consiguió a quién**")
+        atrib_v = lg.atribucion_clientes(pedidos[pedidos["fecha"] <= pd.Timestamp(hoy)], monto_minimo)
+        filtro_v = st.multiselect("Vendedor", sorted(atrib_v["vendedor"].unique()), key="atrib_vend")
+        if filtro_v:
+            atrib_v = atrib_v[atrib_v["vendedor"].isin(filtro_v)]
+        st.dataframe(
+            atrib_v, hide_index=True, width="stretch",
+            column_config={
+                "cliente": "Cliente", "vendedor": "Lo consiguió",
+                "primera_compra": st.column_config.DateColumn("Primera compra", format="DD/MM/YYYY"),
+                "compras": "Compras", "venta_total": st.column_config.NumberColumn("Venta acumulada", format="dollar"),
+                "ganado": st.column_config.CheckboxColumn("Ya recompró"),
+            },
+        )
+        st.caption("Regla de atribución: el cliente es de quien le levantó su primer pedido. Cuenta como ganado hasta que recompra.")
+
+# --------------------------------------------------------------------------
+# Cómo se calcula
+# --------------------------------------------------------------------------
+
+with tab_como:
+    st.subheader("Cómo se calcula cada cosa")
+    st.markdown(
+        """
+**Universo de negocios.** Sale del DENUE del INEGI, filtrado por los giros y municipios que elijas.
+El INEGI lo actualiza por periodos: puede traer negocios que ya cerraron y no traer los más nuevos.
+
+**Empate de clientes.** Cada cliente de tus ventas se busca en el directorio por parecido de nombre
+(70 % coincidencia de palabras, 30 % parecido letra a letra, ignorando «restaurante», «bar», «S.A. de C.V.», etc.).
+Solo toma un negocio por cliente: si un cliente tiene varias sucursales, hoy solo marca una.
+Los empates se pueden corregir a mano en su pestaña.
+
+**Radar.** A cada negocio donde no estás se le pone un puntaje de 0 a 100 con cuatro señales:
+
+| Señal | Qué mide | Peso inicial |
+|---|---|---|
+| Mismo giro | Qué tanto de tu venta viene de negocios con esa misma actividad | 40 |
+| Tamaño parecido | Si tiene un rango de personal como el de tus clientes | 20 |
+| Cercanía | Distancia al cliente actual más cercano | 25 |
+| Contacto | Si el directorio trae teléfono, correo o página web | 15 |
+
+El puntaje es un índice de parecido, **no** una probabilidad de compra. Eso se comprueba en el piloto.
+
+**Ficha del cliente.**
+- *Compra cada*: días promedio entre sus compras.
+- *Ritmo*: días sin comprar contra su propia frecuencia. Hasta 1.5 veces es «al corriente»; hasta 3 veces, «atrasado»; más, «inactivo».
+- *Tendencia*: venta del periodo reciente contra el periodo anterior del mismo largo (3 veces su frecuencia, mínimo 90 días). Sube o baja si cambia 20 % o más.
+- Con menos de 3 compras no hay ritmo ni tendencia: aparece como nuevo.
+- Mide lo que el cliente te compra a ti, no lo que él vende.
+
+**Vendedores.** Un cliente es de quien le levantó su primer pedido, y cuenta como ganado hasta la segunda compra.
+
+**Pedidos chicos.** Los pedidos por debajo del monto mínimo (ajustable) no cuentan: son muestras o cortesías.
+        """
+    )
