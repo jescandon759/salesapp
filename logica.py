@@ -397,6 +397,20 @@ def _un_cliente_por_negocio(res: pd.DataFrame) -> pd.DataFrame:
     return res
 
 
+def buscar_en_directorio(texto: str, universo: pd.DataFrame, n: int = 8) -> pd.DataFrame:
+    """Los negocios del directorio más parecidos a un texto (para empatar a mano)."""
+    columnas = ["id", "nombre", "colonia", "municipio", "actividad", "similitud"]
+    q = nucleo(texto)
+    if universo.empty or not q:
+        return pd.DataFrame(columns=columnas)
+    nombres = [nucleo(v) for v in universo["nombre"]]
+    puntaje = np.array([0.6 * fuzz.token_set_ratio(q, c) + 0.4 * fuzz.partial_ratio(q, c) if c else 0.0 for c in nombres])
+    orden = np.argsort(-puntaje)[:n]
+    out = universo.iloc[orden][["id", "nombre", "colonia", "municipio", "actividad"]].copy()
+    out["similitud"] = np.round(puntaje[orden]).astype(int)
+    return out.reset_index(drop=True)
+
+
 # --------------------------------------------------------------------------
 # Tipo de cliente
 # --------------------------------------------------------------------------

@@ -268,16 +268,54 @@ with tab_emp:
             ids_cliente[f["id"]] = ids_cliente.get(f["id"], 0.0) + float(venta_cli.get(f["cliente"], 0.0))
         tipos_cli = dict(zip(editado["cliente"], editado["tipo"]))
         opciones_modelo = {f"{f['cliente']}": f["id"] for _, f in buenos.sort_values("cliente").iterrows()}
+        # Empates hechos a mano (clientes tipo «Negocio» que la app no encontró sola)
+        sin_empate = editado[editado["tipo"].eq("Negocio") & ~(editado["ok"] & editado["id"].ne(""))]
+        manuales = {c: i for c, i in st.session_state.get("empates_manuales", {}).items() if c in set(sin_empate["cliente"])}
+        for c, i in manuales.items():
+            ids_cliente[i] = ids_cliente.get(i, 0.0) + float(venta_cli.get(c, 0.0))
+            opciones_modelo[c] = i
         cuenta = editado["tipo"].value_counts()
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Clientes con venta", len(empate) - int(cuenta.get("Interno", 0)))
-        c2.metric("Negocios en el directorio", len(buenos))
+        c2.metric("Negocios en el directorio", len(buenos) + len(manuales))
         c3.metric("Negocios sin encontrar", int((editado["tipo"].eq("Por revisar")).sum()))
         c4.metric("Personas, corporativos y eventos", int(cuenta.reindex(["Persona", "Corporativo", "Evento"]).fillna(0).sum()))
         st.caption(
             "«Por revisar» son clientes que no empataron: si son bares o restaurantes, cámbialos a «Negocio» "
             "(o busca su nombre en el directorio); si son personas, cámbialos a «Persona»."
         )
+
+        # ---- Buscar a mano en el directorio ----
+        faltan = list(sin_empate.sort_values("cliente")["cliente"])
+        with st.expander(f"🔎 Buscar en el directorio los {len(faltan)} negocios que no encontró solos "
+                         f"({len(manuales)} ya asignados)", expanded=bool(faltan) and not manuales):
+            if not faltan:
+                st.write("No hay negocios pendientes de buscar.")
+            else:
+                st.caption("Elige un cliente, busca su nombre en el directorio y asígnalo. Así cuenta para el mapa y el radar.")
+                cli_sel = st.selectbox(
+                    "Cliente", faltan, format_func=lambda c: ("✅ " if c in manuales else "") + c, key="manual_cliente",
+                )
+                consulta = st.text_input("Buscar en el directorio por nombre", value=cli_sel, key=f"manual_q_{cli_sel}")
+                cand = lg.buscar_en_directorio(consulta, universo)
+                if cand.empty:
+                    st.info("Sin resultados. Prueba con menos palabras o revisa que el giro y el municipio estén en el filtro.")
+                else:
+                    opts = {f"{r.nombre} · {r.colonia} · {r.actividad[:40]} ({r.similitud})": r.id for r in cand.itertuples()}
+                    pick = st.selectbox("Negocio del directorio", list(opts), key=f"manual_pick_{cli_sel}")
+                    b1, b2 = st.columns([1, 3])
+                    if b1.button("Asignar", type="primary", key=f"manual_ok_{cli_sel}"):
+                        st.session_state.setdefault("empates_manuales", {})[cli_sel] = opts[pick]
+                        st.rerun()
+                    if cli_sel in manuales and b2.button("Quitar este empate", key=f"manual_rm_{cli_sel}"):
+                        st.session_state["empates_manuales"].pop(cli_sel, None)
+                        st.rerun()
+            if manuales:
+                nom = universo.set_index("id")["nombre"].to_dict()
+                st.dataframe(
+                    pd.DataFrame({"Cliente": list(manuales), "Negocio en el directorio": [nom.get(i, "") for i in manuales.values()]}),
+                    hide_index=True, width="stretch",
+                )
         st.caption(
             "Un cliente puede no aparecer porque está en otro giro o municipio, porque el directorio lo "
             "registra con otro nombre, o porque el negocio abrió después de la última actualización del INEGI."
