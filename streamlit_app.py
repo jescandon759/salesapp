@@ -77,6 +77,11 @@ def empate_cache(alias_items: tuple, universo: pd.DataFrame, exigencia: int, ver
     return lg.empatar_clientes({k: list(v) for k, v in alias_items}, universo, exigencia)
 
 
+@st.cache_data(show_spinner="Probando el radar con tus clientes…")
+def backtest_cache(universo: pd.DataFrame, items: tuple) -> dict | None:
+    return lg.backtest_radar(universo, dict(items))
+
+
 def pesos_mx(v) -> str:
     return "—" if pd.isna(v) else f"${v:,.0f}"
 
@@ -409,6 +414,31 @@ with tab_radar:
         st.caption(f"**{len(radar):,}** de {len(radar_base):,} negocios cumplen este perfil.")
     if radar.empty:
         st.warning("Ningún negocio cumple este perfil. Quita algún filtro (tamaño, palabras o colonias).")
+
+    with st.expander("🎯 ¿Qué tan bien acierta el radar? (prueba con tus propios clientes)"):
+        bt = backtest_cache(universo.drop(columns="es_cliente"), tuple(sorted(ids_cliente.items())))
+        if not bt:
+            st.info("Necesito al menos 6 clientes empatados con el directorio para probarlo.")
+        else:
+            act, mej = bt["actual"], bt["mejor"]
+            st.caption(
+                f"Escondo cada uno de tus **{bt['n']}** clientes, armo el radar con los demás y veo en qué lugar "
+                "habría quedado entre todos los negocios donde no vendes. Al azar caería a la mitad de la lista (50 %) "
+                "y solo 10 % de los clientes quedaría en el top 10 %."
+            )
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Lugar típico en la lista", f"top {act['mediana_percentil']:.0f} %", help="Mediana. Menor es mejor; 50 % = azar.")
+            m2.metric("Clientes que habría encontrado en el top 10 %", f"{act['top10']:.0f} %", help="Azar = 10 %.")
+            m3.metric("Clientes que habría encontrado en el top 20 %", f"{act['top20']:.0f} %", help="Azar = 20 %.")
+            st.markdown(
+                f"**Mejor combinación de pesos probada:** giro {mej['pesos']['giro']}, tamaño {mej['pesos']['tamano']}, "
+                f"cercanía {mej['pesos']['cercania']}, contacto {mej['pesos']['contacto']} → "
+                f"top 20 %: {mej['top20']:.0f} % (con los pesos actuales: {act['top20']:.0f} %)."
+            )
+            st.caption(
+                "Con pocos clientes esta combinación puede estar «memorizando» tus datos. "
+                "Úsala solo si supera claramente a la actual (más de 10 puntos); si no, deja los pesos como están."
+            )
 
     f1, f2, f3 = st.columns([2, 2, 1])
     giro_r = f1.multiselect("Giro", sorted(radar["giro"].unique()), key="radar_giro")

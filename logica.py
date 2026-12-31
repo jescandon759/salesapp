@@ -12,6 +12,8 @@ import unicodedata
 import zipfile
 from datetime import date, timedelta
 
+import itertools
+
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process
@@ -573,6 +575,72 @@ def calcular_radar(
 # --------------------------------------------------------------------------
 
 # Palabras de negocios populares o de paso; el perfil «Exclusivo» las deja fuera
+def _componentes_fold(cli: pd.DataFrame, pro: pd.DataFrame, ids_cliente: dict[str, float]) -> np.ndarray:
+    """Las 4 señales (giro, tamaño, cercanía, contacto), de 0 a 1, de cada negocio de `pro`."""
+    peso_cli = cli["id"].map(ids_cliente).fillna(0).clip(lower=0) + 1.0
+
+    def afinidad(col: str) -> np.ndarray:
+        parte = peso_cli.groupby(cli[col].values).sum()
+        parte = parte / parte.max()
+        return pro[col].map(parte).fillna(0.0).to_numpy(float)
+
+    km, _ = distancia_min_km(pro["lat"], pro["lon"], cli["lat"], cli["lon"])
+    tel = pro["telefono"].astype(str).str.strip().ne("").to_numpy(float)
+    web = (pro["correo"].astype(str).str.strip().ne("") | pro["web"].astype(str).str.strip().ne("")).to_numpy(float)
+    return np.column_stack([afinidad("actividad"), afinidad("tamano"), np.exp(-np.asarray(km) / 1.5), 0.5 * tel + 0.5 * web])
+
+
+_CLAVES_PESO = ["giro", "tamano", "cercania", "contacto"]
+
+
+def backtest_radar(universo: pd.DataFrame, ids_cliente: dict[str, float], rejilla=(0, 20, 40, 60)) -> dict | None:
+    """Mide qué tan bien acierta el radar: se esconde cada cliente, se arma el radar con los demás
+    y se ve en qué lugar quedó el escondido entre todos los negocios donde no vendes.
+
+    Devuelve, para los pesos actuales y para la mejor combinación de una rejilla:
+    mediana del percentil (0 % = primerísimo, 50 % = azar), % de clientes que caen en el top 10 % y 20 %.
+    """
+    ids = [i for i in ids_cliente if i in set(universo["id"])]
+    if len(ids) < 6:
+        return None
+    pos = np.full(len(ids), -1)
+    folds = []
+    for k, h in enumerate(ids):
+        modelo = set(ids) - {h}
+        cli = universo[universo["id"].isin(modelo)]
+        pro = universo[~universo["id"].isin(modelo)].reset_index(drop=True)
+        folds.append(_componentes_fold(cli, pro, ids_cliente))
+        pos[k] = int(pro.index[pro["id"] == h][0])
+
+    def evaluar(w: np.ndarray) -> np.ndarray:
+        out = []
+        for comp, p in zip(folds, pos):
+            sc = comp @ w
+            # percentil con empates a la mitad: 0 = el escondido quedó primero
+            out.append(((sc > sc[p]).sum() + 0.5 * ((sc == sc[p]).sum() - 1)) / (len(sc) - 1))
+        return np.array(out)
+
+    def resumen(w: np.ndarray) -> dict:
+        pct = evaluar(w)
+        return {
+            "pesos": {k: int(v) for k, v in zip(_CLAVES_PESO, w)},
+            "mediana_percentil": float(np.median(pct) * 100),
+            "top10": float((pct <= 0.10).mean() * 100),
+            "top20": float((pct <= 0.20).mean() * 100),
+        }
+
+    actual = resumen(np.array([PESOS_DEFAULT[k] for k in _CLAVES_PESO], float))
+    mejor, mejor_clave = None, None
+    for w in itertools.product(rejilla, repeat=4):
+        if sum(w) == 0:
+            continue
+        pct = evaluar(np.array(w, float))
+        clave = (-(pct <= 0.20).mean(), np.median(pct))
+        if mejor_clave is None or clave < mejor_clave:
+            mejor, mejor_clave = np.array(w, float), clave
+    return {"n": len(ids), "actual": actual, "mejor": resumen(mejor)}
+
+
 PALABRAS_POPULARES = (
     "TAQUERIA, TACOS, TORTAS, FONDA, COCINA ECONOMICA, ANTOJITOS, LONCHERIA, CENADURIA, "
     "POLLO, HAMBURGUESAS, COMIDA CORRIDA, BIRRIA, PAN, ABARROTES, MINISUPER, KIOSKO, OXXO"
