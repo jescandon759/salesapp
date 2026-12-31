@@ -487,6 +487,15 @@ def distancia_min_km(lat, lon, lat_c, lon_c, bloque: int = 2000):
     return dist, cual
 
 
+def _comparten_marca(a: str, b: str, largo: int = 5) -> bool:
+    """¿Dos nombres comparten una palabra distintiva (mismo arranque de ≥5 letras)? 'BOCANITA' y 'BOCANA' sí."""
+    for x in nucleo(a).split():
+        for y in nucleo(b).split():
+            if len(x) >= largo and len(y) >= largo and x[:largo] == y[:largo]:
+                return True
+    return False
+
+
 PESOS_DEFAULT = {"giro": 40, "tamano": 20, "cercania": 25, "contacto": 15}
 
 
@@ -532,12 +541,18 @@ def calcular_radar(
         s_cerca = pd.Series(np.exp(-km / 1.5), index=pro.index)
         pro["km_cliente"] = np.round(km, 2)
         pro["cliente_cercano"] = cli["nombre"].to_numpy()[cual]
+        cerca = pro["km_cliente"].to_numpy() <= 0.15
+        pro["sucursal_de"] = [
+            c if ok and _comparten_marca(n, c) else ""
+            for ok, n, c in zip(cerca, pro["nombre"], pro["cliente_cercano"])
+        ]
         n_giro = cli.groupby("actividad").size()
         pro["clientes_mismo_giro"] = pro["actividad"].map(n_giro).fillna(0).astype(int)
     else:
         s_giro = s_tam = s_cerca = pd.Series(0.0, index=pro.index)
         pro["km_cliente"] = np.nan
         pro["cliente_cercano"] = ""
+        pro["sucursal_de"] = ""
         pro["clientes_mismo_giro"] = 0
         pesos = {**pesos, "giro": 0, "tamano": 0, "cercania": 0}
 
@@ -668,6 +683,8 @@ def aplicar_perfil(radar: pd.DataFrame, perfil: dict) -> pd.DataFrame:
     r = radar
     if r.empty:
         return r
+    if perfil.get("ocultar_sucursales", True) and "sucursal_de" in r:
+        r = r[r["sucursal_de"].eq("")]  # sucursales de tus clientes: no son prospectos nuevos
     if perfil.get("tamano_min"):
         r = r[r["tamano"].map(tamano_num) >= int(perfil["tamano_min"])]
     if perfil.get("actividades"):

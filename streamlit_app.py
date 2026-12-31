@@ -431,6 +431,11 @@ with tab_radar:
             help="Ej.: mezcal, vinos, terraza, cantina. Vacío = no filtra.",
         )
         con_cont = st.checkbox("Solo negocios con teléfono, correo o web", key=f"cont_{kp}")
+        ver_suc = st.checkbox(
+            "Mostrar también posibles sucursales de mis clientes", key=f"suc_{kp}",
+            help="Negocios a menos de 150 m de un cliente y con casi el mismo nombre (ej. «La Bocanita» junto a «La Bocana»). "
+                 "Por defecto se ocultan porque ya son tu cliente.",
+        )
 
     ids_modelo = {opciones_modelo[m] for m in modelo_sel} if modelo_sel else None
     radar_base = lg.calcular_radar(universo.drop(columns="es_cliente"), ids_cliente, pesos, ids_modelo)
@@ -438,6 +443,7 @@ with tab_radar:
         "tamano_min": 0 if tam_min == "Cualquiera" else lg.tamano_num(tam_min),
         "actividades": actividades, "colonias_incluir": colonias_inc, "colonias_excluir": colonias_exc,
         "excluir_palabras": pal_exc, "incluir_palabras": pal_inc, "con_contacto": con_cont,
+        "ocultar_sucursales": not ver_suc,
     })
     if len(radar_base):
         st.caption(f"**{len(radar):,}** de {len(radar_base):,} negocios cumplen este perfil.")
