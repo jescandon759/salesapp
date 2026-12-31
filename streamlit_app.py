@@ -230,6 +230,7 @@ tab_cob, tab_radar, tab_cli, tab_ven, tab_emp, tab_como = st.tabs(
 
 ids_cliente: dict[str, float] = {}
 tipos_cli: dict[str, str] = {}
+opciones_modelo: dict[str, str] = {}  # «cliente (negocio)» -> id en el directorio
 with tab_emp:
     st.subheader("¿Cuáles negocios del directorio ya son tus clientes?")
     if not hay_ventas:
@@ -266,6 +267,7 @@ with tab_emp:
         for _, f in buenos.iterrows():
             ids_cliente[f["id"]] = ids_cliente.get(f["id"], 0.0) + float(venta_cli.get(f["cliente"], 0.0))
         tipos_cli = dict(zip(editado["cliente"], editado["tipo"]))
+        opciones_modelo = {f"{f['cliente']}": f["id"] for _, f in buenos.sort_values("cliente").iterrows()}
         cuenta = editado["tipo"].value_counts()
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Clientes con venta", len(empate) - int(cuenta.get("Interno", 0)))
@@ -311,7 +313,64 @@ with tab_radar:
             "cercania": cols[2].slider("Cerca de un cliente actual", 0, 100, lg.PESOS_DEFAULT["cercania"]),
             "contacto": cols[3].slider("Tiene teléfono o web", 0, 100, lg.PESOS_DEFAULT["contacto"]),
         }
-    radar = lg.calcular_radar(universo.drop(columns="es_cliente"), ids_cliente, pesos)
+    # ---- ¿A qué tipo de cliente quieres llegar? ----
+    st.markdown("**¿A qué tipo de cliente quieres llegar?**")
+    perfil_sel = st.radio(
+        "Perfil", ["Recomendado", "Exclusivo / alta gama", "Personalizado"], horizontal=True,
+        label_visibility="collapsed", key="perfil_radar",
+        help="Recomendado: negocios parecidos a tus clientes actuales. Exclusivo: además deja fuera negocios populares "
+             "y de menos de 6 personas. Personalizado: tú pones todos los filtros.",
+    )
+    kp = {"Recomendado": "rec", "Exclusivo / alta gama": "exc", "Personalizado": "per"}[perfil_sel]
+    excl = perfil_sel == "Exclusivo / alta gama"
+    st.caption({
+        "rec": "Te muestra los negocios más parecidos a tus clientes actuales (giro, tamaño y cercanía).",
+        "exc": "Parecidos a tus clientes, pero sin taquerías, fondas, abarrotes y similares, y con al menos 6 personas. "
+               "Para elegir mejor, escoge abajo cuáles de tus clientes son el modelo a seguir.",
+        "per": "Elige abajo exactamente qué buscas: tamaño, tipo de negocio, colonias y palabras.",
+    }[kp])
+
+    with st.expander("Afinar el perfil", expanded=perfil_sel != "Recomendado"):
+        modelo_sel = st.multiselect(
+            "Clientes modelo: ¿a cuáles de tus clientes quieres que se parezcan los prospectos?",
+            list(opciones_modelo), key=f"modelo_{kp}",
+            help="Vacío = todos tus clientes. Si escoges solo tus mejores lugares, el radar busca negocios parecidos a esos.",
+        )
+        estratos = sorted(universo["tamano"].dropna().unique(), key=lg.tamano_num)
+        g1, g2 = st.columns(2)
+        tam_min = g1.select_slider(
+            "Tamaño mínimo (personal ocupado)", options=["Cualquiera"] + estratos,
+            value=("6 a 10 personas" if excl and "6 a 10 personas" in estratos else "Cualquiera"), key=f"tam_{kp}",
+        )
+        actividades = g2.multiselect("Tipo de negocio (actividad)", sorted(universo["actividad"].unique()), key=f"act_{kp}")
+        g3, g4 = st.columns(2)
+        colonias_inc = g3.multiselect(
+            "Solo estas colonias", sorted(universo["colonia"].unique()), key=f"cinc_{kp}",
+            help="Vacío = todas. Útil para limitarte a las zonas que consideras de buen nivel.",
+        )
+        colonias_exc = g4.multiselect("Excluir estas colonias", sorted(universo["colonia"].unique()), key=f"cexc_{kp}")
+        g5, g6 = st.columns(2)
+        pal_exc = g5.text_area(
+            "Excluir si el nombre o giro contiene (separado por comas)", height=90, key=f"pexc_{kp}",
+            value=lg.PALABRAS_POPULARES if excl else "",
+        )
+        pal_inc = g6.text_area(
+            "Solo si el nombre o giro contiene (separado por comas)", height=90, key=f"pinc_{kp}",
+            help="Ej.: mezcal, vinos, terraza, cantina. Vacío = no filtra.",
+        )
+        con_cont = st.checkbox("Solo negocios con teléfono, correo o web", key=f"cont_{kp}")
+
+    ids_modelo = {opciones_modelo[m] for m in modelo_sel} if modelo_sel else None
+    radar_base = lg.calcular_radar(universo.drop(columns="es_cliente"), ids_cliente, pesos, ids_modelo)
+    radar = lg.aplicar_perfil(radar_base, {
+        "tamano_min": 0 if tam_min == "Cualquiera" else lg.tamano_num(tam_min),
+        "actividades": actividades, "colonias_incluir": colonias_inc, "colonias_excluir": colonias_exc,
+        "excluir_palabras": pal_exc, "incluir_palabras": pal_inc, "con_contacto": con_cont,
+    })
+    if len(radar_base):
+        st.caption(f"**{len(radar):,}** de {len(radar_base):,} negocios cumplen este perfil.")
+    if radar.empty:
+        st.warning("Ningún negocio cumple este perfil. Quita algún filtro (tamaño, palabras o colonias).")
 
     f1, f2, f3 = st.columns([2, 2, 1])
     giro_r = f1.multiselect("Giro", sorted(radar["giro"].unique()), key="radar_giro")
@@ -602,6 +661,8 @@ El puntaje es un índice de parecido, **no** una probabilidad de compra. Eso se 
 - Mide lo que el cliente te compra a ti, no lo que él vende.
 
 **Vendedores.** Un cliente es de quien le levantó su primer pedido, y cuenta como ganado hasta la segunda compra.
+
+**Perfil del cliente al que quieres llegar.** El INEGI no dice si un lugar es «de buen gusto» o exclusivo, así que la app lo aproxima con lo que sí sabe: a quién ya le vendes (clientes modelo), el tamaño del negocio, el tipo de negocio, la colonia y palabras en el nombre. El perfil «Exclusivo» solo es un punto de partida; lo más confiable es escoger tus clientes modelo y las colonias que tú consideras buenas.
 
 **Tipo de cliente.** No todos tus clientes son bares o restaurantes: también hay personas, empresas, eventos y compras de tu propio equipo. La app propone un tipo para cada uno y lo puedes corregir en «Empate de clientes». Solo los «Negocio» alimentan el mapa y el radar; los «Interno» no cuentan en ningún total.
 

@@ -477,18 +477,23 @@ def calcular_radar(
     universo: pd.DataFrame,
     ids_cliente: dict[str, float],
     pesos: dict[str, float] | None = None,
+    ids_modelo: set[str] | None = None,
 ) -> pd.DataFrame:
     """Ordena los negocios donde NO estás por parecido con tus clientes.
 
     ids_cliente: {id del negocio: venta acumulada del cliente}. La venta pondera
     el parecido: el giro de tus mejores clientes pesa más.
+    ids_modelo: subconjunto de clientes de los que aprende el radar (los que el usuario
+    considera «el cliente ideal»). Por defecto, todos.
 
     El puntaje (0-100) es un índice de parecido, NO una probabilidad de compra.
     """
     pesos = {**PESOS_DEFAULT, **(pesos or {})}
     u = universo.copy()
     u["es_cliente"] = u["id"].isin(ids_cliente.keys())
-    cli = u[u["es_cliente"]]
+    # Aprende solo de los clientes modelo (por defecto, todos), pero nunca propone a un cliente actual
+    modelo = set(ids_modelo) & set(ids_cliente) if ids_modelo else set(ids_cliente)
+    cli = u[u["id"].isin(modelo)]
     pro = u[~u["es_cliente"]].copy()
     if pro.empty:
         return pro.assign(puntaje=[], motivo=[], km_cliente=[])
@@ -546,6 +551,59 @@ def calcular_radar(
         + pro["lat"].round(6).astype(str) + "," + pro["lon"].round(6).astype(str)
     )
     return pro.sort_values(["puntaje", "nombre"], ascending=[False, True]).reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------
+# Perfil del cliente al que se quiere llegar
+# --------------------------------------------------------------------------
+
+# Palabras de negocios populares o de paso; el perfil «Exclusivo» las deja fuera
+PALABRAS_POPULARES = (
+    "TAQUERIA, TACOS, TORTAS, FONDA, COCINA ECONOMICA, ANTOJITOS, LONCHERIA, CENADURIA, "
+    "POLLO, HAMBURGUESAS, COMIDA CORRIDA, BIRRIA, PAN, ABARROTES, MINISUPER, KIOSKO, OXXO"
+)
+
+
+def tamano_num(t: str) -> int:
+    """Límite inferior del estrato de personal ocupado ('11 a 30 personas' -> 11)."""
+    m = re.search(r"\d+", str(t))
+    return int(m.group()) if m else 0
+
+
+def _palabras(texto: str) -> list[str]:
+    return [normalizar(p) for p in re.split(r"[,;\n]", texto or "") if normalizar(p)]
+
+
+def aplicar_perfil(radar: pd.DataFrame, perfil: dict) -> pd.DataFrame:
+    """Filtra el radar según el cliente al que se quiere llegar.
+
+    Claves (todas opcionales): tamano_min (int), actividades, colonias_incluir,
+    colonias_excluir, excluir_palabras (texto), incluir_palabras (texto), con_contacto (bool).
+    """
+    r = radar
+    if r.empty:
+        return r
+    if perfil.get("tamano_min"):
+        r = r[r["tamano"].map(tamano_num) >= int(perfil["tamano_min"])]
+    if perfil.get("actividades"):
+        r = r[r["actividad"].isin(perfil["actividades"])]
+    if perfil.get("colonias_incluir"):
+        r = r[r["colonia"].isin(perfil["colonias_incluir"])]
+    if perfil.get("colonias_excluir"):
+        r = r[~r["colonia"].isin(perfil["colonias_excluir"])]
+    texto = (r["nombre"].astype(str) + " " + r["razon_social"].astype(str) + " " + r["actividad"].astype(str)).map(normalizar)
+    excluir = _palabras(perfil.get("excluir_palabras", ""))
+    if excluir and len(r):
+        patron = "|".join(rf"\b{re.escape(p)}\b" for p in excluir)
+        r = r[~texto.loc[r.index].str.contains(patron, regex=True)]
+    incluir = _palabras(perfil.get("incluir_palabras", ""))
+    if incluir and len(r):
+        patron = "|".join(rf"\b{re.escape(p)}\b" for p in incluir)
+        r = r[texto.loc[r.index].str.contains(patron, regex=True)]
+    if perfil.get("con_contacto") and len(r):
+        r = r[r["telefono"].astype(str).str.strip().ne("") | r["correo"].astype(str).str.strip().ne("")
+              | r["web"].astype(str).str.strip().ne("")]
+    return r.reset_index(drop=True)
 
 
 # --------------------------------------------------------------------------
