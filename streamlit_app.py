@@ -73,7 +73,7 @@ def leer_archivo_ventas(contenido: bytes, nombre: str) -> dict[str, pd.DataFrame
 
 
 @st.cache_data(show_spinner="Buscando a tus clientes en el directorio…")
-def empate_cache(alias_items: tuple, universo: pd.DataFrame, exigencia: int) -> pd.DataFrame:
+def empate_cache(alias_items: tuple, universo: pd.DataFrame, exigencia: int, version: int) -> pd.DataFrame:
     return lg.empatar_clientes({k: list(v) for k, v in alias_items}, universo, exigencia)
 
 
@@ -241,7 +241,7 @@ with tab_emp:
             "Revisa la lista: **desmarca los empates equivocados**. Los clientes sin empate siguen contando "
             "en Clientes y Vendedores; solo no aparecen en el mapa."
         )
-        empate = empate_cache(tuple((k, tuple(v)) for k, v in sorted(alias.items())), universo, exigencia)
+        empate = empate_cache(tuple((k, tuple(v)) for k, v in sorted(alias.items())), universo, exigencia, lg.VERSION_EMPATE)
         venta_cli = pedidos[pedidos["total"] >= monto_minimo].groupby("cliente")["total"].sum()
         empate = empate[empate["cliente"].isin(venta_cli.index)].reset_index(drop=True)
         empate["tipo"] = empate["cliente"].map(lg.clasificar_clientes(empate, internos))

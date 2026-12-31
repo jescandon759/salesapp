@@ -401,6 +401,7 @@ def _un_cliente_por_negocio(res: pd.DataFrame) -> pd.DataFrame:
 # Tipo de cliente
 # --------------------------------------------------------------------------
 
+VERSION_EMPATE = 3  # súbelo cuando cambie la lógica del empate (invalida la memoria de la app)
 TIPOS_CLIENTE = ["Negocio", "Persona", "Corporativo", "Evento", "Interno", "Por revisar"]
 TIPOS_DEFAULT = ["Negocio", "Persona", "Corporativo", "Evento", "Por revisar"]  # "Interno" no cuenta
 _CORPORATIVOS = ("LIVERPOOL",)
