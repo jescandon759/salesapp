@@ -250,9 +250,31 @@ with tab_emp:
         venta_cli = pedidos[pedidos["total"] >= monto_minimo].groupby("cliente")["total"].sum()
         empate = empate[empate["cliente"].isin(venta_cli.index)].reset_index(drop=True)
         empate["tipo"] = empate["cliente"].map(lg.clasificar_clientes(empate, internos))
+        guard = st.session_state.get("clasif_guardada")
+        if guard:  # lo que el usuario ya había decidido a mano y cargó de su archivo
+            empate["tipo"] = [guard["tipo"].get(c, t) for c, t in zip(empate["cliente"], empate["tipo"])]
+            empate["ok"] = [bool(guard["ok"].get(c, o)) for c, o in zip(empate["cliente"], empate["ok"])]
+        subida = st.file_uploader("Cargar mi clasificación guardada (CSV)", type="csv", key="clasif_up",
+                                  help="El archivo que descargaste antes con «Guardar mi clasificación».")
+        if subida is not None and subida.file_id != st.session_state.get("clasif_id"):
+            try:
+                g = pd.read_csv(subida, dtype=str, keep_default_na=False)
+                st.session_state["clasif_guardada"] = {
+                    "tipo": dict(zip(g["cliente"], g["tipo"])),
+                    "ok": {c: v.strip().lower() in ("true", "1", "si", "sí") for c, v in zip(g["cliente"], g["es_el_mismo"])},
+                }
+                ids_validos = set(universo["id"])
+                st.session_state["empates_manuales"] = {
+                    c: i for c, i in zip(g["cliente"], g["id_manual"]) if i and i in ids_validos
+                }
+                st.session_state["clasif_id"] = subida.file_id
+                st.session_state["editor_v"] = st.session_state.get("editor_v", 0) + 1
+                st.rerun()
+            except Exception:
+                st.error("No pude leer ese archivo. Debe ser el CSV que descargaste con «Guardar mi clasificación».")
         editado = st.data_editor(
             empate.sort_values(["ok", "similitud"], ascending=[False, False]),
-            hide_index=True, width="stretch", key="editor_empate",
+            hide_index=True, width="stretch", key=f"editor_empate_{st.session_state.get('editor_v', 0)}",
             disabled=["cliente", "id", "negocio", "colonia", "municipio", "similitud", "nota"],
             column_order=["tipo", "ok", "cliente", "negocio", "colonia", "municipio", "similitud", "nota"],
             column_config={
@@ -285,6 +307,13 @@ with tab_emp:
         c2.metric("Negocios en el directorio", len(buenos) + len(manuales))
         c3.metric("Negocios sin encontrar", int((editado["tipo"].eq("Por revisar")).sum()))
         c4.metric("Personas, corporativos y eventos", int(cuenta.reindex(["Persona", "Corporativo", "Evento"]).fillna(0).sum()))
+        guardar = editado[["cliente", "tipo", "ok"]].rename(columns={"ok": "es_el_mismo"}).copy()
+        guardar["id_manual"] = guardar["cliente"].map(manuales).fillna("")
+        st.download_button(
+            "💾 Guardar mi clasificación (CSV)", guardar.to_csv(index=False).encode("utf-8-sig"),
+            file_name="clasificacion_clientes.csv", mime="text/csv",
+            help="Descárgala cuando termines de clasificar y súbela la próxima vez para no repetir el trabajo.",
+        )
         st.caption(
             "«Por revisar» son clientes que no empataron: si son bares o restaurantes, cámbialos a «Negocio» "
             "(o busca su nombre en el directorio); si son personas, cámbialos a «Persona»."
@@ -483,8 +512,15 @@ with tab_cob:
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Negocios en la zona", f"{n_uni:,}")
     k2.metric("Ya son clientes", f"{n_cli:,}")
-    k3.metric("Cobertura", f"{(n_cli / n_uni * 100):.1f}%")
-    k4.metric("Sin cubrir", f"{n_uni - n_cli:,}")
+    n_obj = int(len(radar_base) * 0.20)  # mercado objetivo: el 20 % del radar que más se parece a tus clientes
+    cob = f"{n_cli / (n_cli + n_obj) * 100:.0f}%" if n_obj and n_cli else "—"
+    k3.metric(
+        "Cobertura del mercado objetivo", cob,
+        help="Clientes actuales ÷ (clientes + el 20 % de negocios que más se parece a ellos). "
+             "Ese 20 % es donde la prueba del radar encuentra a la mayoría de tus clientes, así que es tu mercado real. "
+             "Dividir entre todos los negocios de la zona daría un número sin sentido.",
+    )
+    k4.metric("Prospectos por visitar en ese mercado", f"{n_obj:,}")
 
     n_top = st.slider("Prospectos del radar a resaltar en el mapa", 0, 200, 30, step=10)
     ids_top = set(radar.head(n_top)["id"])
