@@ -521,8 +521,8 @@ def calcular_radar(
     modelo = set(ids_modelo) & set(ids_cliente) if ids_modelo else set(ids_cliente)
     cli = u[u["id"].isin(modelo)]
     pro = u[~u["es_cliente"]].copy()
-    # El directorio trae negocios sin nombre real («… SIN NOMBRE»): no se pueden visitar, fuera del radar
-    pro = pro[~pro["nombre"].astype(str).str.upper().str.contains("SIN NOMBRE", regex=False)]
+    # El directorio trae negocios sin nombre real («… SIN NOMBRE») y oficinas administrativas de cadenas: no se pueden visitar, fuera del radar
+    pro = pro[~pro["nombre"].astype(str).str.upper().str.contains("SIN NOMBRE|OFICINAS ADMINISTRATIVAS", regex=True)]
     if pro.empty:
         return pro.assign(puntaje=[], motivo=[], km_cliente=[])
 
