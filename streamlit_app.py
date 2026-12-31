@@ -182,6 +182,13 @@ with st.sidebar.expander("Ajustes"):
         "Exigencia al empatar clientes con el directorio", 70, 100, 85,
         help="Más alto = menos empates equivocados, pero más clientes sin encontrar.",
     )
+    _vend = sorted(pedidos["vendedor"].dropna().astype(str).unique()) if pedidos is not None and "vendedor" in pedidos else []
+    internos_txt = st.text_area(
+        "Nombres internos (uno por línea)", value="\n".join(_vend), height=110,
+        help="Compras de tu propio equipo o de la empresa. Se marcan como «Interno» y no cuentan en clientes ni rankings. "
+             "Ya vienen los vendedores; agrega aquí al dueño u otros nombres.",
+    )
+internos = [x.strip() for x in internos_txt.splitlines() if x.strip()]
 
 # --------------------------------------------------------------------------
 # Encabezado
@@ -222,6 +229,7 @@ tab_cob, tab_radar, tab_cli, tab_ven, tab_emp, tab_como = st.tabs(
 # --------------------------------------------------------------------------
 
 ids_cliente: dict[str, float] = {}
+tipos_cli: dict[str, str] = {}
 with tab_emp:
     st.subheader("¿Cuáles negocios del directorio ya son tus clientes?")
     if not hay_ventas:
@@ -235,12 +243,18 @@ with tab_emp:
         empate = empate_cache(tuple((k, tuple(v)) for k, v in sorted(alias.items())), universo, exigencia)
         venta_cli = pedidos[pedidos["total"] >= monto_minimo].groupby("cliente")["total"].sum()
         empate = empate[empate["cliente"].isin(venta_cli.index)].reset_index(drop=True)
+        empate["tipo"] = empate["cliente"].map(lg.clasificar_clientes(empate, internos))
         editado = st.data_editor(
             empate.sort_values(["ok", "similitud"], ascending=[False, False]),
             hide_index=True, width="stretch", key="editor_empate",
-            disabled=["cliente", "id", "negocio", "colonia", "municipio", "similitud"],
-            column_order=["ok", "cliente", "negocio", "colonia", "municipio", "similitud"],
+            disabled=["cliente", "id", "negocio", "colonia", "municipio", "similitud", "nota"],
+            column_order=["tipo", "ok", "cliente", "negocio", "colonia", "municipio", "similitud", "nota"],
             column_config={
+                "tipo": st.column_config.SelectboxColumn(
+                    "Tipo", options=lg.TIPOS_CLIENTE, required=True,
+                    help="Solo los «Negocio» entran al mapa y al radar. «Interno» no cuenta en ningún total.",
+                ),
+                "nota": "Nota",
                 "ok": st.column_config.CheckboxColumn("Es el mismo", help="Desmarca si el empate está mal."),
                 "cliente": "Cliente (tus ventas)",
                 "negocio": "Negocio en el directorio",
@@ -248,19 +262,35 @@ with tab_emp:
                 "similitud": st.column_config.ProgressColumn("Parecido", min_value=0, max_value=100, format="%d"),
             },
         )
-        buenos = editado[editado["ok"] & editado["id"].ne("")]
+        buenos = editado[editado["ok"] & editado["id"].ne("") & editado["tipo"].eq("Negocio")]
         for _, f in buenos.iterrows():
             ids_cliente[f["id"]] = ids_cliente.get(f["id"], 0.0) + float(venta_cli.get(f["cliente"], 0.0))
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Clientes con venta", len(empate))
-        c2.metric("Encontrados en el directorio", len(buenos))
-        c3.metric("Sin encontrar", len(empate) - len(buenos))
+        tipos_cli = dict(zip(editado["cliente"], editado["tipo"]))
+        cuenta = editado["tipo"].value_counts()
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Clientes con venta", len(empate) - int(cuenta.get("Interno", 0)))
+        c2.metric("Negocios en el directorio", len(buenos))
+        c3.metric("Negocios sin encontrar", int((editado["tipo"].eq("Por revisar")).sum()))
+        c4.metric("Personas, corporativos y eventos", int(cuenta.reindex(["Persona", "Corporativo", "Evento"]).fillna(0).sum()))
+        st.caption(
+            "«Por revisar» son clientes que no empataron: si son bares o restaurantes, cámbialos a «Negocio» "
+            "(o busca su nombre en el directorio); si son personas, cámbialos a «Persona»."
+        )
         st.caption(
             "Un cliente puede no aparecer porque está en otro giro o municipio, porque el directorio lo "
             "registra con otro nombre, o porque el negocio abrió después de la última actualización del INEGI."
         )
 
 universo = universo.assign(es_cliente=universo["id"].isin(ids_cliente.keys()))
+
+# Pedidos que cuentan en Clientes y Vendedores (según el tipo de cliente)
+pedidos_an = pedidos
+if hay_ventas:
+    tipos_ver = st.sidebar.multiselect(
+        "4. Tipos de cliente que cuentan", lg.TIPOS_CLIENTE, default=lg.TIPOS_DEFAULT,
+        help="Afecta las pestañas Clientes y Vendedores. Por defecto no cuentan las compras internas.",
+    )
+    pedidos_an = pedidos[pedidos["cliente"].map(tipos_cli).fillna("Por revisar").isin(tipos_ver)]
 
 # --------------------------------------------------------------------------
 # Radar (se calcula aquí porque el mapa de cobertura lo usa)
@@ -395,8 +425,8 @@ with tab_cli:
     if not hay_ventas:
         st.info("Sube tu historial de pedidos para ver antigüedad, frecuencia, volumen y alertas por cliente.")
     else:
-        ficha = lg.ficha_clientes(pedidos, hoy, monto_minimo)
-        atrib = lg.atribucion_clientes(pedidos[pedidos["fecha"] <= pd.Timestamp(hoy)], monto_minimo)
+        ficha = lg.ficha_clientes(pedidos_an, hoy, monto_minimo)
+        atrib = lg.atribucion_clientes(pedidos_an[pedidos_an["fecha"] <= pd.Timestamp(hoy)], monto_minimo)
         ficha = ficha.merge(atrib[["cliente", "vendedor"]], on="cliente", how="left")
 
         atrasados = ficha[ficha["ritmo"].isin(["Atrasado", "Inactivo"])].sort_values("venta_total", ascending=False)
@@ -471,7 +501,7 @@ with tab_cli:
             f"Ritmo: **{ICONO_RITMO[f['ritmo']]}** · Tendencia: **{ICONO_TEND[f['tendencia']]}** · "
             f"Lo consiguió: **{f['vendedor']}**"
         )
-        det = pedidos[(pedidos["cliente"] == elegido) & (pedidos["total"] >= monto_minimo) & (pedidos["fecha"] <= pd.Timestamp(hoy))]
+        det = pedidos_an[(pedidos_an["cliente"] == elegido) & (pedidos_an["total"] >= monto_minimo) & (pedidos_an["fecha"] <= pd.Timestamp(hoy))]
         mensual = det.set_index("fecha")["total"].resample("MS").sum().reset_index()
         mensual["mes"] = mensual["fecha"].dt.strftime("%Y-%m")
         st.altair_chart(
@@ -495,7 +525,7 @@ with tab_ven:
         periodos = {"Últimos 30 días": 30, "Últimos 90 días": 90, "Últimos 12 meses": 365, "Todo el historial": None}
         periodo = st.radio("Periodo", list(periodos), index=1, horizontal=True)
         desde = hoy - timedelta(days=periodos[periodo]) if periodos[periodo] else None
-        tab = lg.tablero_vendedores(pedidos, hoy, desde, monto_minimo)
+        tab = lg.tablero_vendedores(pedidos_an, hoy, desde, monto_minimo)
         if tab.empty:
             st.info("No hay pedidos en ese periodo.")
         else:
@@ -522,7 +552,7 @@ with tab_ven:
                 },
             )
         st.markdown("**Quién consiguió a quién**")
-        atrib_v = lg.atribucion_clientes(pedidos[pedidos["fecha"] <= pd.Timestamp(hoy)], monto_minimo)
+        atrib_v = lg.atribucion_clientes(pedidos_an[pedidos_an["fecha"] <= pd.Timestamp(hoy)], monto_minimo)
         filtro_v = st.multiselect("Vendedor", sorted(atrib_v["vendedor"].unique()), key="atrib_vend")
         if filtro_v:
             atrib_v = atrib_v[atrib_v["vendedor"].isin(filtro_v)]
@@ -572,6 +602,10 @@ El puntaje es un índice de parecido, **no** una probabilidad de compra. Eso se 
 - Mide lo que el cliente te compra a ti, no lo que él vende.
 
 **Vendedores.** Un cliente es de quien le levantó su primer pedido, y cuenta como ganado hasta la segunda compra.
+
+**Tipo de cliente.** No todos tus clientes son bares o restaurantes: también hay personas, empresas, eventos y compras de tu propio equipo. La app propone un tipo para cada uno y lo puedes corregir en «Empate de clientes». Solo los «Negocio» alimentan el mapa y el radar; los «Interno» no cuentan en ningún total.
+
+**Sucursales.** Si varios clientes empatan con el mismo negocio del directorio (por ejemplo, sucursales de una cadena), solo el de mejor parecido queda empatado; los demás se marcan como «posible sucursal».
 
 **Pedidos chicos.** Los pedidos por debajo del monto mínimo (ajustable) no cuentan: son muestras o cortesías.
         """

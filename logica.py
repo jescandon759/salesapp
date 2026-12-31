@@ -345,7 +345,7 @@ def empatar_clientes(alias: dict[str, list[str]], universo: pd.DataFrame, exigen
     Devuelve una fila por cliente: cliente, id, negocio, colonia, municipio,
     similitud y 'ok' (True si alcanzó la exigencia).
     """
-    columnas = ["cliente", "id", "negocio", "colonia", "municipio", "similitud", "ok"]
+    columnas = ["cliente", "id", "negocio", "colonia", "municipio", "similitud", "ok", "nota"]
     if universo.empty or not alias:
         return pd.DataFrame(columns=columnas)
 
@@ -370,11 +370,79 @@ def empatar_clientes(alias: dict[str, list[str]], universo: pd.DataFrame, exigen
                     if mejor is None or sim > mejor[0]:
                         mejor = (sim, pos)
         if mejor is None or mejor[0] < exigencia:
-            filas.append([cliente, "", "", "", "", round(mejor[0]) if mejor else 0, False])
+            filas.append([cliente, "", "", "", "", round(mejor[0]) if mejor else 0, False, ""])
         else:
             n = universo.iloc[mejor[1]]
-            filas.append([cliente, n["id"], n["nombre"], n["colonia"], n["municipio"], round(mejor[0]), True])
-    return pd.DataFrame(filas, columns=columnas)
+            filas.append([cliente, n["id"], n["nombre"], n["colonia"], n["municipio"], round(mejor[0]), True, ""])
+    res = pd.DataFrame(filas, columns=columnas)
+    return _un_cliente_por_negocio(res)
+
+
+def _un_cliente_por_negocio(res: pd.DataFrame) -> pd.DataFrame:
+    """Si varios clientes empatan con el mismo negocio del directorio (p. ej. sucursales
+    de una cadena), solo el de mejor parecido conserva el empate; los demás quedan como
+    'posible sucursal' y se pueden activar a mano."""
+    res = res.copy()
+    ok = res[res["ok"]]
+    for _, grupo in ok.groupby("id"):
+        if len(grupo) < 2:
+            continue
+        # mejor parecido; a igualdad, el nombre más parecido en longitud al del directorio
+        orden = grupo.assign(_d=(grupo["cliente"].str.len() - grupo["negocio"].str.len()).abs())
+        orden = orden.sort_values(["similitud", "_d", "cliente"], ascending=[False, True, True])
+        ganador = orden.iloc[0]
+        for idx in orden.index[1:]:
+            res.loc[idx, "ok"] = False
+            res.loc[idx, "nota"] = f"Posible sucursal de «{ganador['cliente']}»"
+    return res
+
+
+# --------------------------------------------------------------------------
+# Tipo de cliente
+# --------------------------------------------------------------------------
+
+TIPOS_CLIENTE = ["Negocio", "Persona", "Corporativo", "Evento", "Interno", "Por revisar"]
+TIPOS_DEFAULT = ["Negocio", "Persona", "Corporativo", "Evento", "Por revisar"]  # "Interno" no cuenta
+_CORPORATIVOS = ("LIVERPOOL",)
+
+
+def _es_nombre_interno(palabras: list[str], interno: str) -> bool:
+    """True si cada palabra del nombre interno aparece (casi igual) en el cliente."""
+    toks = interno.split()
+    if len(toks) < 2:
+        return " ".join(palabras) == interno
+    libres = list(palabras)
+    for t in toks:
+        mejor = max(libres, key=lambda p: fuzz.ratio(t, p), default=None)
+        if mejor is None or fuzz.ratio(t, mejor) < 80:
+            return False
+        libres.remove(mejor)
+    return True
+
+
+def clasificar_clientes(empate: pd.DataFrame, internos: list[str]) -> dict[str, str]:
+    """Propone un tipo para cada cliente (el usuario lo puede corregir).
+
+    Interno: se parece a un vendedor o a un nombre interno. Corporativo: palabras
+    clave (p. ej. Liverpool). Evento: empieza con 'Evento' o 'Cata'. Negocio: empató con
+    el directorio. El resto queda 'Por revisar'.
+    """
+    internos_n = [normalizar(i) for i in internos if str(i).strip()]
+    tipos: dict[str, str] = {}
+    for _, f in empate.iterrows():
+        nombre = normalizar(f["cliente"])
+        palabras = nombre.split()
+        if any(_es_nombre_interno(palabras, i) for i in internos_n):
+            tipos[f["cliente"]] = "Interno"
+        elif any(p in palabras for p in _CORPORATIVOS):
+            tipos[f["cliente"]] = "Corporativo"
+        elif palabras and palabras[0] in ("EVENTO", "CATA"):
+            tipos[f["cliente"]] = "Evento"
+        elif f["ok"] or f.get("nota"):  # empatado, o sucursal de uno empatado
+            tipos[f["cliente"]] = "Negocio"
+        else:
+            tipos[f["cliente"]] = "Por revisar"
+    return tipos
 
 
 # --------------------------------------------------------------------------
